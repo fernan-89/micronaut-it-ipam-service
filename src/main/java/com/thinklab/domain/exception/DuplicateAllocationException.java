@@ -1,5 +1,7 @@
 package com.thinklab.domain.exception;
 
+import com.thinklab.kit.domain.BusinessException;
+
 /** Domain Exception: an address already allocated in that subnet. RFC 7807 mapping: HTTP 409 Conflict. */
 public class DuplicateAllocationException extends BusinessException {
 

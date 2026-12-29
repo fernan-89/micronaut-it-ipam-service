@@ -71,6 +71,12 @@ curl -X POST "http://localhost:8110/it-ipam/v1/allocation/initiate" -H "X-Tenant
 001 hexagonal architecture · 005 UUID identity sovereignty and audit tracing · 013 BIAN conventions · 019 HTTP 409 for state conflicts ·
 030 subnets and allocations, IPv4 only, handed out by the registry · 031 a subnet is judged when read · 032 staff only · 033 no overlapping subnets, one holder per address.
 
+## Shared code
+
+The RFC 7807 error answers (`GlobalExceptionHandler`), the Hash Token Registry client and the clock come from
+`micronaut-thinklab-service-kit` (its ADR-006). The HTTP status of a business error is the last three digits of its
+code, so a new exception needs no mapping here.
+
 ## License
 
 Licensed under the [PolyForm Strict License 1.0.0](LICENSE): you may read and use this software for noncommercial purposes only. Modifying it, creating derivative works, redistributing it and any commercial use are not permitted without a separate written license. This software is not open source.
