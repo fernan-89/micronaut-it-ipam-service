@@ -19,6 +19,7 @@ import com.thinklab.domain.model.Subnet;
 import com.thinklab.domain.model.Subnet.SubnetStatus;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.SubnetDocument;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.SubnetDocument.SubnetPersistenceMapper;
+import com.thinklab.kit.data.ServiceDatabase;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
@@ -43,7 +44,6 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -70,11 +70,11 @@ class SubnetMongoAdapterTest {
         MongoDatabase database = mock(MongoDatabase.class);
         collection = mock(MongoCollection.class);
         when(client.getDatabase("ipam_test")).thenReturn(database);
-        when(client.getDatabase("thinklab_it_ipam_db")).thenReturn(database);
         when(database.getCollection("subnets", SubnetDocument.class)).thenReturn(collection);
         when(collection.withCodecRegistry(any())).thenReturn(collection);
         sequences = mock(MongoCollection.class);
-        when(database.getCollection("subnet_sequences")).thenReturn(sequences);
+        when(database.getCollection("subnet_sequences", Document.class)).thenReturn(sequences);
+        when(sequences.withCodecRegistry(any())).thenReturn(sequences);
         when(sequences.findOneAndUpdate(any(Bson.class), any(Bson.class), any(FindOneAndUpdateOptions.class))).thenReturn(Mono.just(new Document("value", 5L)));
         when(collection.updateOne(any(Bson.class), any(Bson.class))).thenReturn(Mono.just(UpdateResult.acknowledged(1, 1L, null)));
         when(collection.insertOne(any(SubnetDocument.class))).thenReturn(Mono.just(InsertOneResult.acknowledged(new BsonObjectId(new ObjectId()))));
@@ -182,7 +182,7 @@ class SubnetMongoAdapterTest {
         Instant now = Instant.now();
         Subnet subnet = subnet("10.20.0.0/24", now, UUID.randomUUID());
         findsStored(List.of(), List.of(stored(subnet("10.20.0.0/16", now.plusSeconds(1), UUID.randomUUID()), 9L)));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.create(subnet)).expectNext(subnet).verifyComplete();
         StepVerifier.create(adapter.create(subnet)).expectNext(subnet).verifyComplete();
@@ -207,7 +207,7 @@ class SubnetMongoAdapterTest {
         Subnet subnet = subnet("10.20.0.0/24", now, UUID.randomUUID());
         Subnet legacy = subnet("10.20.0.0/25", now.minusSeconds(3600), UUID.randomUUID());
         findsStored(List.of(stored(subnet("10.20.0.0/16", now, UUID.randomUUID()), 3L)), List.of(stored(legacy, null)));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.create(subnet)).expectErrorSatisfies(error -> {
             assertTrue(error instanceof DuplicateSubnetException);
@@ -224,7 +224,7 @@ class SubnetMongoAdapterTest {
         Subnet subnet = subnet("10.20.0.0/24", now, UUID.randomUUID());
         Subnet beingCreated = subnet("10.20.0.0/16", now, UUID.randomUUID());
         findsStored(List.of(stored(beingCreated, null)), List.of(stored(beingCreated, null)), List.of(stored(beingCreated, 9L)));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI, Duration.ofMillis(1), 10);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI), Duration.ofMillis(1), 10);
 
         StepVerifier.create(adapter.create(subnet)).expectNext(subnet).verifyComplete();
 
@@ -239,7 +239,7 @@ class SubnetMongoAdapterTest {
         Subnet subnet = subnet("10.20.0.0/24", now, UUID.randomUUID());
         Subnet stuck = subnet("10.20.0.0/16", now, UUID.randomUUID());
         findsStored(List.of(stored(stuck, null)));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI, Duration.ofMillis(1), 2);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI), Duration.ofMillis(1), 2);
 
         StepVerifier.create(adapter.create(subnet)).expectError(DuplicateSubnetException.class).verify();
 
@@ -255,7 +255,7 @@ class SubnetMongoAdapterTest {
         MongoCommandException other = new MongoCommandException(new BsonDocument("code", new BsonInt32(13)).append("errmsg", new BsonString("nope")), new ServerAddress());
         when(sequences.findOneAndUpdate(any(Bson.class), any(Bson.class), any(FindOneAndUpdateOptions.class)))
                 .thenReturn(Mono.error(duplicate), Mono.just(new Document("value", 1L)), Mono.error(other), Mono.error(new IllegalStateException("down")));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.create(subnet)).expectNext(subnet).verifyComplete();
         StepVerifier.create(adapter.create(subnet)).expectError(MongoCommandException.class).verify();
@@ -264,18 +264,17 @@ class SubnetMongoAdapterTest {
     }
 
     @Test
-    @DisplayName("a name already used is a duplicate; any other write error passes through; the lookups are scoped to the tenant; the URI may omit the database")
+    @DisplayName("a name already used is a duplicate; any other write error passes through; the lookups are scoped to the tenant")
     void namesAndLookups() {
         Subnet subnet = subnet("10.20.0.0/24");
         when(collection.insertOne(any(SubnetDocument.class))).thenReturn(Mono.error(writeError(11000))).thenReturn(Mono.error(writeError(1)));
         finds(List.of(subnet), List.of(subnet));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, "mongodb://localhost:27017");
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.create(subnet)).expectErrorSatisfies(error -> assertTrue(error.getMessage().contains("named"))).verify();
         StepVerifier.create(adapter.create(subnet)).expectError(MongoWriteException.class).verify();
         StepVerifier.create(adapter.findById(subnet.getId(), org)).assertNext(found -> assertEquals(subnet.getId(), found.getId())).verifyComplete();
         StepVerifier.create(adapter.findAll(org)).expectNextCount(1).verifyComplete();
-        assertThrows(NullPointerException.class, () -> new SubnetMongoRepositoryAdapter(client, null));
     }
 
     @Test
@@ -288,7 +287,7 @@ class SubnetMongoAdapterTest {
                 .thenReturn(Mono.just(UpdateResult.acknowledged(0, 0L, null)))
                 .thenReturn(Mono.error(writeError(11000)))
                 .thenReturn(Mono.error(writeError(2)));
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.save(subnet, SubnetStatus.ACTIVE, entry)).verifyComplete();
         StepVerifier.create(adapter.save(subnet, SubnetStatus.ACTIVE, entry)).expectError(InvalidSubnetStatusException.class).verify();
@@ -312,7 +311,7 @@ class SubnetMongoAdapterTest {
         var entry = subnet.reactivate("op");
         when(collection.updateOne(any(Bson.class), any(Bson.class))).thenReturn(Mono.just(UpdateResult.acknowledged(1, 1L, null)));
         finds(List.of(subnet("10.20.0.0/23")), List.of());
-        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(client, URI);
+        SubnetMongoRepositoryAdapter adapter = new SubnetMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.save(subnet, SubnetStatus.RETIRED, entry)).expectError(DuplicateSubnetException.class).verify();
         StepVerifier.create(adapter.save(subnet, SubnetStatus.RETIRED, entry)).verifyComplete();

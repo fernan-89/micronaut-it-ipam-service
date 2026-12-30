@@ -1,16 +1,11 @@
 package com.thinklab.infrastructure.adapter.out.persistence.repository;
 
-import com.mongodb.ConnectionString;
-import com.mongodb.MongoClientSettings;
-import com.mongodb.MongoServerException;
-import com.mongodb.MongoWriteException;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.result.UpdateResult;
 import com.mongodb.client.model.Updates;
-import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoCollection;
 import com.thinklab.domain.exception.DuplicateSubnetException;
 import com.thinklab.domain.exception.InvalidSubnetStatusException;
@@ -21,12 +16,10 @@ import com.thinklab.domain.repository.SubnetRepository;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.SubnetDocument;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.SubnetDocument.AuditEntryDocument;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.SubnetDocument.SubnetPersistenceMapper;
-import io.micronaut.context.annotation.Property;
+import com.thinklab.kit.data.MongoFailures;
+import com.thinklab.kit.data.ServiceDatabase;
 import jakarta.inject.Singleton;
 import org.bson.Document;
-import org.bson.codecs.configuration.CodecRegistries;
-import org.bson.codecs.configuration.CodecRegistry;
-import org.bson.codecs.pojo.PojoCodecProvider;
 import org.bson.conversions.Bson;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,7 +28,6 @@ import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Objects;
 import java.util.UUID;
 
 /**
@@ -51,9 +43,7 @@ import java.util.UUID;
 public class SubnetMongoRepositoryAdapter implements SubnetRepository {
 
     private static final Logger log = LoggerFactory.getLogger(SubnetMongoRepositoryAdapter.class);
-    static final String DEFAULT_DATABASE = "thinklab_it_ipam_db";
     static final String COLLECTION_NAME = "subnets";
-    static final int DUPLICATE_KEY = 11000;
     private static final String FIELD_ID = "_id";
     private static final String FIELD_ORGANISATION = "organisationId";
     private static final String FIELD_STATUS = "status";
@@ -64,42 +54,33 @@ public class SubnetMongoRepositoryAdapter implements SubnetRepository {
     static final Duration SETTLE_POLL = Duration.ofMillis(20);
     static final int SETTLE_ATTEMPTS = 250;
 
-    private static final CodecRegistry POJO_CODEC_REGISTRY = CodecRegistries.fromRegistries(
-            MongoClientSettings.getDefaultCodecRegistry(),
-            CodecRegistries.fromProviders(PojoCodecProvider.builder().automatic(true).build())
-    );
-
-    private final MongoClient mongoClient;
-    private final String database;
-
+    private final ServiceDatabase database;
     private final Duration settlePoll;
     private final int settleAttempts;
 
-    public SubnetMongoRepositoryAdapter(MongoClient mongoClient, @Property(name = "mongodb.uri") String mongoUri) {
-        this(mongoClient, mongoUri, SETTLE_POLL, SETTLE_ATTEMPTS);
+    public SubnetMongoRepositoryAdapter(ServiceDatabase database) {
+        this(database, SETTLE_POLL, SETTLE_ATTEMPTS);
     }
 
-    SubnetMongoRepositoryAdapter(MongoClient mongoClient, String mongoUri, Duration settlePoll, int settleAttempts) {
+    SubnetMongoRepositoryAdapter(ServiceDatabase database, Duration settlePoll, int settleAttempts) {
         this.settlePoll = settlePoll;
         this.settleAttempts = settleAttempts;
-        this.mongoClient = mongoClient;
-        String configured = new ConnectionString(Objects.requireNonNull(mongoUri, "mongodb.uri cannot be null.")).getDatabase();
-        this.database = configured != null ? configured : DEFAULT_DATABASE;
+        this.database = database;
     }
 
     private MongoCollection<Document> getSequences() {
-        return mongoClient.getDatabase(database).getCollection(SEQUENCES_COLLECTION);
+        return database.collection(SEQUENCES_COLLECTION);
     }
 
     private MongoCollection<SubnetDocument> getCollection() {
-        return mongoClient.getDatabase(database).getCollection(COLLECTION_NAME, SubnetDocument.class).withCodecRegistry(POJO_CODEC_REGISTRY);
+        return database.collection(COLLECTION_NAME, SubnetDocument.class);
     }
 
     @Override
     public Mono<Subnet> create(Subnet subnet) {
         log.debug("[PERSISTENCE] Monolithic create for Subnet Aggregate: {}", subnet.getId());
         return Mono.from(getCollection().insertOne(SubnetPersistenceMapper.toDocument(subnet)))
-                .onErrorMap(MongoWriteException.class, error -> duplicate(error, subnet))
+                .onErrorMap(MongoFailures::isDuplicateKey, error -> duplicate(subnet))
                 .then(Mono.defer(() -> takeTicket(subnet.getOrganisationId())))
                 .flatMap(ticket -> Mono.from(getCollection().updateOne(Filters.eq(FIELD_ID, subnet.getId()), Updates.set(FIELD_SEQUENCE, ticket))).thenReturn(ticket))
                 .flatMap(ticket -> settle(subnet, ticket, settleAttempts));
@@ -109,7 +90,7 @@ public class SubnetMongoRepositoryAdapter implements SubnetRepository {
     private Mono<Long> takeTicket(UUID organisationId) {
         Mono<Long> next = Mono.defer(() -> Mono.from(getSequences().findOneAndUpdate(Filters.eq(FIELD_ID, organisationId), Updates.inc("value", 1L),
                         new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER))).map(counter -> counter.getLong("value")));
-        return next.onErrorResume(error -> error instanceof MongoServerException server && server.getCode() == DUPLICATE_KEY, error -> next);
+        return next.onErrorResume(MongoFailures::isDuplicateKey, error -> next);
     }
 
     /**
@@ -160,7 +141,7 @@ public class SubnetMongoRepositoryAdapter implements SubnetRepository {
                 .flatMap(result -> result.getMatchedCount() == 0
                         ? Mono.error(new InvalidSubnetStatusException("Subnet was changed by someone else while this change was being recorded; read it again and retry."))
                         : Mono.<Void>empty())
-                .onErrorMap(MongoWriteException.class, error -> duplicate(error, subnet));
+                .onErrorMap(MongoFailures::isDuplicateKey, error -> duplicate(subnet));
         if (expectedStatus != SubnetStatus.RETIRED || subnet.getStatus() != SubnetStatus.ACTIVE) {
             return written;
         }
@@ -190,8 +171,7 @@ public class SubnetMongoRepositoryAdapter implements SubnetRepository {
         return new DuplicateSubnetException("The range " + subnet.getCidr() + " overlaps the active subnet " + other.getCidr() + ".");
     }
 
-    private static Throwable duplicate(MongoWriteException error, Subnet subnet) {
-        return error.getError().getCode() == DUPLICATE_KEY
-                ? new DuplicateSubnetException("A subnet named '" + subnet.getName() + "' already exists in this organisation.") : error;
+    private static DuplicateSubnetException duplicate(Subnet subnet) {
+        return new DuplicateSubnetException("A subnet named '" + subnet.getName() + "' already exists in this organisation.");
     }
 }

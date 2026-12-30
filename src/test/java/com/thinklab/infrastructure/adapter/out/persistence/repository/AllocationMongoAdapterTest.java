@@ -17,6 +17,7 @@ import com.thinklab.domain.model.Ipv4;
 import com.thinklab.domain.model.Subnet;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.AllocationDocument;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.AllocationDocument.AllocationPersistenceMapper;
+import com.thinklab.kit.data.ServiceDatabase;
 import org.bson.BsonDocument;
 import org.bson.BsonObjectId;
 import org.bson.conversions.Bson;
@@ -64,7 +65,6 @@ class AllocationMongoAdapterTest {
         collection = mock(MongoCollection.class);
         publisher = mock(FindPublisher.class);
         when(client.getDatabase("ipam_test")).thenReturn(database);
-        when(client.getDatabase("thinklab_it_ipam_db")).thenReturn(database);
         when(database.getCollection("allocations", AllocationDocument.class)).thenReturn(collection);
         when(collection.withCodecRegistry(any())).thenReturn(collection);
         when(collection.find(any(Bson.class))).thenReturn(publisher);
@@ -121,12 +121,12 @@ class AllocationMongoAdapterTest {
     }
 
     @Test
-    @DisplayName("an address already held is a duplicate that names it; any other write error passes through; the URI may omit the database")
+    @DisplayName("an address already held is a duplicate that names it; any other write error passes through")
     void create() {
         Allocation allocation = allocation("10.20.0.7");
         when(collection.insertOne(any(AllocationDocument.class))).thenReturn(Mono.just(InsertOneResult.acknowledged(new BsonObjectId(new ObjectId()))))
                 .thenReturn(Mono.error(writeError(11000))).thenReturn(Mono.error(writeError(1)));
-        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(client, "mongodb://localhost:27017");
+        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.create(allocation)).expectNext(allocation).verifyComplete();
         StepVerifier.create(adapter.create(allocation)).expectErrorSatisfies(error -> {
@@ -134,7 +134,6 @@ class AllocationMongoAdapterTest {
             assertTrue(error.getMessage().contains("10.20.0.7"));
         }).verify();
         StepVerifier.create(adapter.create(allocation)).expectError(MongoWriteException.class).verify();
-        assertThrows(NullPointerException.class, () -> new AllocationMongoRepositoryAdapter(client, null));
     }
 
     @Test
@@ -142,7 +141,7 @@ class AllocationMongoAdapterTest {
     void lookups() {
         Allocation allocation = allocation("10.20.0.7");
         answers(allocation);
-        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(client, URI);
+        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.findById(allocation.getId(), org)).assertNext(found -> assertEquals(allocation.getId(), found.getId())).verifyComplete();
         StepVerifier.create(adapter.findAll(org, null, null, null, 5)).expectNextCount(1).verifyComplete();
@@ -162,7 +161,7 @@ class AllocationMongoAdapterTest {
     void held() {
         answers(allocation("10.20.0.2"), allocation("10.20.0.9"));
         when(collection.countDocuments(any(Bson.class))).thenReturn(Mono.just(2L));
-        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(client, URI);
+        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.countAllocated(org, subnet.getId())).expectNext(2L).verifyComplete();
         StepVerifier.create(adapter.allocatedAddresses(org, subnet.getId())).expectNext(List.of(Ipv4.parse("10.20.0.2"), Ipv4.parse("10.20.0.9"))).verifyComplete();
@@ -180,7 +179,7 @@ class AllocationMongoAdapterTest {
         when(collection.updateOne(any(Bson.class), any(Bson.class)))
                 .thenReturn(Mono.just(UpdateResult.acknowledged(1, 1L, null)))
                 .thenReturn(Mono.just(UpdateResult.acknowledged(0, 0L, null)));
-        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(client, URI);
+        AllocationMongoRepositoryAdapter adapter = new AllocationMongoRepositoryAdapter(new ServiceDatabase(client, URI));
 
         StepVerifier.create(adapter.save(allocation, AllocationStatus.ALLOCATED, entry)).verifyComplete();
         StepVerifier.create(adapter.save(allocation, AllocationStatus.ALLOCATED, entry)).expectError(InvalidAllocationStatusException.class).verify();

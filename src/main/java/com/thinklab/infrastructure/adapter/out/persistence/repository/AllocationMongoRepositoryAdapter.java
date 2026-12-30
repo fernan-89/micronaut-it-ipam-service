@@ -1,13 +1,9 @@
 package com.thinklab.infrastructure.adapter.out.persistence.repository;
 
-import com.mongodb.ConnectionString;
-import com.mongodb.MongoClientSettings;
-import com.mongodb.MongoWriteException;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.Updates;
-import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoCollection;
 import com.thinklab.domain.exception.DuplicateAllocationException;
 import com.thinklab.domain.model.Ipv4;
@@ -19,11 +15,9 @@ import com.thinklab.domain.repository.AllocationRepository;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.AllocationDocument;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.AllocationDocument.AuditEntryDocument;
 import com.thinklab.infrastructure.adapter.out.persistence.entity.AllocationDocument.AllocationPersistenceMapper;
-import io.micronaut.context.annotation.Property;
+import com.thinklab.kit.data.MongoFailures;
+import com.thinklab.kit.data.ServiceDatabase;
 import jakarta.inject.Singleton;
-import org.bson.codecs.configuration.CodecRegistries;
-import org.bson.codecs.configuration.CodecRegistry;
-import org.bson.codecs.pojo.PojoCodecProvider;
 import org.bson.conversions.Bson;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,7 +26,6 @@ import reactor.core.publisher.Mono;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
 
 /**
@@ -44,31 +37,21 @@ import java.util.UUID;
 public class AllocationMongoRepositoryAdapter implements AllocationRepository {
 
     private static final Logger log = LoggerFactory.getLogger(AllocationMongoRepositoryAdapter.class);
-    static final String DEFAULT_DATABASE = "thinklab_it_ipam_db";
     static final String COLLECTION_NAME = "allocations";
-    static final int DUPLICATE_KEY = 11000;
     private static final String FIELD_ID = "_id";
     private static final String FIELD_ORGANISATION = "organisationId";
     private static final String FIELD_SUBNET = "subnetId";
     private static final String FIELD_STATUS = "status";
     private static final String FIELD_ADDRESS = "address";
 
-    private static final CodecRegistry POJO_CODEC_REGISTRY = CodecRegistries.fromRegistries(
-            MongoClientSettings.getDefaultCodecRegistry(),
-            CodecRegistries.fromProviders(PojoCodecProvider.builder().automatic(true).build())
-    );
+    private final ServiceDatabase database;
 
-    private final MongoClient mongoClient;
-    private final String database;
-
-    public AllocationMongoRepositoryAdapter(MongoClient mongoClient, @Property(name = "mongodb.uri") String mongoUri) {
-        this.mongoClient = mongoClient;
-        String configured = new ConnectionString(Objects.requireNonNull(mongoUri, "mongodb.uri cannot be null.")).getDatabase();
-        this.database = configured != null ? configured : DEFAULT_DATABASE;
+    public AllocationMongoRepositoryAdapter(ServiceDatabase database) {
+        this.database = database;
     }
 
     private MongoCollection<AllocationDocument> getCollection() {
-        return mongoClient.getDatabase(database).getCollection(COLLECTION_NAME, AllocationDocument.class).withCodecRegistry(POJO_CODEC_REGISTRY);
+        return database.collection(COLLECTION_NAME, AllocationDocument.class);
     }
 
     @Override
@@ -76,8 +59,7 @@ public class AllocationMongoRepositoryAdapter implements AllocationRepository {
         log.debug("[PERSISTENCE] Monolithic create for Allocation Aggregate: {}", allocation.getId());
         return Mono.from(getCollection().insertOne(AllocationPersistenceMapper.toDocument(allocation)))
                 .map(result -> allocation)
-                .onErrorMap(MongoWriteException.class, error -> error.getError().getCode() == DUPLICATE_KEY
-                        ? new DuplicateAllocationException("The address " + Ipv4.format(allocation.getAddress()) + " is already allocated in this subnet.") : error);
+                .onErrorMap(MongoFailures::isDuplicateKey, error -> new DuplicateAllocationException("The address " + Ipv4.format(allocation.getAddress()) + " is already allocated in this subnet."));
     }
 
     @Override
